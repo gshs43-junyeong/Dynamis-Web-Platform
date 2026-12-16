@@ -12,7 +12,8 @@ import {
     orderBy,
     writeBatch
 } from "firebase/firestore";
-import { ITEMS_PER_PAGE, formatAuthorLabel, getByteLength, linkifyText, isSafeAttachmentData, hasAllowedAttachmentName, ALLOWED_ATTACHMENT_EXTENSION_LABEL, MAX_ATTACHMENT_FILE_BYTES, MAX_ATTACHMENT_TOTAL_ENCODED_BYTES, uiIcon, iconLabel } from './utils.js';
+import { ITEMS_PER_PAGE, formatAuthorLabel, getByteLength, linkifyText, isSafeAttachmentData, hasAllowedAttachmentName, ALLOWED_ATTACHMENT_EXTENSION_LABEL, MAX_ATTACHMENT_FILE_BYTES, MAX_ATTACHMENT_TOTAL_ENCODED_BYTES, uiIcon, iconLabel, renderImagePreviews } from './utils.js';
+import { pushDetailUrl, leaveDetailUrl, bindDetailRoute } from './detailroute.js';
 import { reportListLoadError } from './loaderror.js';
 import { pollCachedList } from './listCache.js';
 import { loggedInUser, ensureAdminAction } from './state.js';
@@ -24,6 +25,7 @@ import { isUnread, createNewBadge } from './unread.js';
 let events = [];
 let displayEventsGlobal = [];
 let currentEventDocId = null;
+let openEventId = null; // 지금 상세 모달에 열려 있는 이벤트(닫혀 있으면 null)
 let eventCommentsListener = null;
 let eventLikeUnsub = null;
 let currentEventPage = 1;
@@ -315,15 +317,17 @@ export async function openEventById(docId) {
 }
 
 async function openEventDetail(ev) {
-    if (!ev) return;
+    if (!ev) return false;
 
     const expired = (ev.deadline || 0) - serverNow() <= 0;
     if (expired && !canViewExpired(ev)) {
         alert('⛔ 마감된 이벤트입니다. 내용을 확인할 수 없습니다.');
-        return;
+        return false;
     }
 
     currentEventDocId = ev.docId;
+    openEventId = ev.docId;
+    pushDetailUrl('event', ev.docId);
 
     const modalTitle = document.getElementById('event-modal-title');
     const modalAuthor = document.getElementById('event-modal-author');
@@ -357,6 +361,8 @@ async function openEventDetail(ev) {
     if (fileListContainer) fileListContainer.innerHTML = '';
     if (fileBox) fileBox.style.display = 'none';
     if (modalText) modalText.innerText = '';
+    const previewBox = document.getElementById('event-modal-image-previews');
+    renderImagePreviews(previewBox, []);
 
     // 본문 문서를 서버에서 가져온다. 마감 후 비관리자/비작성자는 규칙이 막아 실패한다.
     let contentBlocked = false;
@@ -366,6 +372,7 @@ async function openEventDetail(ev) {
             const data = contentSnap.data();
             if (modalText) modalText.innerHTML = linkifyText(data.content || '');
             const filesToRender = data.files || [];
+            if (openEventId === ev.docId) renderImagePreviews(previewBox, filesToRender);
             if (filesToRender.length > 0 && fileListContainer) {
                 if (fileBox) fileBox.style.display = 'block';
                 filesToRender.forEach((fObj) => {
@@ -536,12 +543,29 @@ export async function deleteCurrentEvent() {
     }
 }
 
-export function closeEvent() {
+// 모달만 닫는다(주소는 그대로). 뒤로 가기처럼 주소가 먼저 바뀐 경우에 쓴다.
+function closeEventModal() {
     const eventModal = document.getElementById('event-modal');
     if (eventModal) eventModal.style.display = 'none';
     if (eventCommentsListener) eventCommentsListener();
     if (eventLikeUnsub) { eventLikeUnsub(); eventLikeUnsub = null; }
+    openEventId = null;
 }
+
+// 닫기 버튼·삭제 후: 모달을 닫고 주소도 목록(/event)으로 되돌린다.
+export function closeEvent() {
+    closeEventModal();
+    leaveDetailUrl('event');
+}
+
+// /event/<docId> 주소와 상세 모달을 연결한다(detailroute.js 참고).
+const eventRoute = bindDetailRoute({
+    section: 'event',
+    findById: (id) => events.find((ev) => ev.docId === id),
+    open: (ev) => openEventDetail(ev),
+    closeQuietly: closeEventModal,
+    openId: () => openEventId,
+});
 
 // 현재 메모리에 올라와 있는 이벤트 목록(읽기 전용 사본).
 export function getEvents() {
@@ -558,5 +582,6 @@ export function listenEvents() {
         events = data;
         renderEvents();
         emit(EVENTS.EVENTS_CHANGED, events);
+        eventRoute.dataLoaded();
     }, (err) => reportListLoadError('이벤트', err));
 }

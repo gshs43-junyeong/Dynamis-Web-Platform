@@ -13,6 +13,7 @@ import {
 } from "firebase/firestore";
 import { ITEMS_PER_PAGE, formatAuthorBatchName, getByteLength, iconLabel } from './utils.js';
 import { reportListLoadError } from './loaderror.js';
+import { pushDetailUrl, leaveDetailUrl, bindDetailRoute } from './detailroute.js';
 import { pollCachedList } from './listCache.js';
 import { loggedInUser } from './state.js';
 import { renderLikeWidget } from './likes.js';
@@ -22,6 +23,7 @@ import { isUnread, createNewBadge } from './unread.js';
 let faqs = [];
 let displayFaqsGlobal = [];
 let currentFaqDocId = null;
+let openFaqId = null; // 지금 상세 모달에 열려 있는 질문(닫혀 있으면 null)
 let faqAnswersSnapshotListener = null;
 let faqLikeUnsub = null;
 let currentFaqPage = 1;
@@ -186,6 +188,8 @@ export function openFaqById(docId) {
 function openFaqDetail(faq) {
     if (!faq) return;
     currentFaqDocId = faq.docId;
+    openFaqId = faq.docId;
+    pushDetailUrl('faq', faq.docId);
 
     const title = document.getElementById('faq-modal-title');
     const author = document.getElementById('faq-modal-author');
@@ -311,12 +315,29 @@ export async function deleteCurrentFaq() {
     }
 }
 
-export function closeFaq() {
+// 모달만 닫는다(주소는 그대로). 뒤로 가기처럼 주소가 먼저 바뀐 경우에 쓴다.
+function closeFaqModal() {
     const faqModal = document.getElementById('faq-modal');
     if (faqModal) faqModal.style.display = 'none';
     if (faqAnswersSnapshotListener) faqAnswersSnapshotListener();
     if (faqLikeUnsub) { faqLikeUnsub(); faqLikeUnsub = null; }
+    openFaqId = null;
 }
+
+// 닫기 버튼·삭제 후: 모달을 닫고 주소도 목록(/faq)으로 되돌린다.
+export function closeFaq() {
+    closeFaqModal();
+    leaveDetailUrl('faq');
+}
+
+// /faq/<docId> 주소와 상세 모달을 연결한다(detailroute.js 참고).
+const faqRoute = bindDetailRoute({
+    section: 'faq',
+    findById: (id) => faqs.find((f) => f.docId === id),
+    open: (faq) => openFaqDetail(faq),
+    closeQuietly: closeFaqModal,
+    openId: () => openFaqId,
+});
 
 // 현재 메모리에 올라와 있는 FAQ 목록(읽기 전용 사본).
 export function getFaqs() {
@@ -330,5 +351,6 @@ export function listenFaqs() {
         faqs = data;
         renderFaqs();
         emit(EVENTS.FAQS_CHANGED, faqs);
+        faqRoute.dataLoaded();
     }, (err) => reportListLoadError('FAQ', err));
 }

@@ -13,7 +13,8 @@ import {
     orderBy,
     writeBatch
 } from "firebase/firestore";
-import { ITEMS_PER_PAGE, formatAuthorLabel, getByteLength, NOTICE_TAGS, linkifyText, isSafeAttachmentData, hasAllowedAttachmentName, ALLOWED_ATTACHMENT_EXTENSION_LABEL, MAX_ATTACHMENT_FILE_BYTES, MAX_ATTACHMENT_TOTAL_ENCODED_BYTES, uiIcon, iconLabel } from './utils.js';
+import { ITEMS_PER_PAGE, formatAuthorLabel, getByteLength, NOTICE_TAGS, linkifyText, isSafeAttachmentData, hasAllowedAttachmentName, ALLOWED_ATTACHMENT_EXTENSION_LABEL, MAX_ATTACHMENT_FILE_BYTES, MAX_ATTACHMENT_TOTAL_ENCODED_BYTES, uiIcon, iconLabel, renderImagePreviews } from './utils.js';
+import { pushDetailUrl, leaveDetailUrl, bindDetailRoute } from './detailroute.js';
 import { reportListLoadError } from './loaderror.js';
 import { pollCachedList } from './listCache.js';
 import { loggedInUser, ensureAdminAction } from './state.js';
@@ -24,6 +25,9 @@ import { isUnread, createNewBadge } from './unread.js';
 let notices = [];
 let displayNoticesGlobal = [];
 let currentNoticeDocId = null;
+// 지금 상세 모달에 열려 있는 글(닫혀 있으면 null). currentNoticeDocId는 닫은 뒤에도
+// 남아 있어서 "열려 있는지" 판단에 쓸 수 없다.
+let openNoticeId = null;
 let commentsSnapshotListener = null;
 let noticeLikeUnsub = null;
 let currentPage = 1;
@@ -344,6 +348,8 @@ export function openNoticeById(docId) {
 async function openNoticeDetail(n) {
     if (!n) return;
     currentNoticeDocId = n.docId;
+    openNoticeId = n.docId;
+    pushDetailUrl('notice', n.docId);
 
     const modalTitle = document.getElementById('modal-title');
     const modalTag = document.getElementById('modal-tag');
@@ -379,6 +385,8 @@ async function openNoticeDetail(n) {
 
     if (fileListContainer) fileListContainer.innerHTML = '';
     if (fileBox) fileBox.style.display = 'none';
+    const previewBox = document.getElementById('modal-image-previews');
+    renderImagePreviews(previewBox, []);
 
     // 옛 형태(카드에 본문·첨부가 그대로 있는) 공지는 바로 보여주고, 새 형태는
     // notices/{id}/content/main에서 따로 읽어온다 — 목록을 볼 때는 이 바이트를
@@ -398,6 +406,8 @@ async function openNoticeDetail(n) {
         }
     }
     if (content !== null && modalText) modalText.innerHTML = linkifyText(content || '');
+    // 본문을 기다리는 사이 다른 글로 넘어갔으면 이 글의 이미지를 그리지 않는다.
+    if (openNoticeId === n.docId) renderImagePreviews(previewBox, files);
 
     if (files.length > 0) {
         if (fileBox) fileBox.style.display = 'block';
@@ -555,12 +565,29 @@ export async function deleteCurrentNotice() {
     }
 }
 
-export function closeNotice() {
+// 모달만 닫는다(주소는 그대로). 뒤로 가기처럼 주소가 먼저 바뀐 경우에 쓴다.
+function closeNoticeModal() {
     const noticeModal = document.getElementById('notice-modal');
     if (noticeModal) noticeModal.style.display = 'none';
     if (commentsSnapshotListener) commentsSnapshotListener();
     if (noticeLikeUnsub) { noticeLikeUnsub(); noticeLikeUnsub = null; }
+    openNoticeId = null;
 }
+
+// 닫기 버튼·삭제 후: 모달을 닫고 주소도 목록(/notice)으로 되돌린다.
+export function closeNotice() {
+    closeNoticeModal();
+    leaveDetailUrl('notice');
+}
+
+// /notice/<docId> 주소와 상세 모달을 연결한다(detailroute.js 참고).
+const noticeRoute = bindDetailRoute({
+    section: 'notice',
+    findById: (id) => notices.find((n) => n.docId === id),
+    open: (n) => openNoticeDetail(n),
+    closeQuietly: closeNoticeModal,
+    openId: () => openNoticeId,
+});
 
 // 현재 메모리에 올라와 있는 공지 목록(읽기 전용 사본).
 // 홈 대시보드·통합 검색이 Firestore를 다시 구독하지 않고 이 값을 재사용한다.
@@ -579,5 +606,6 @@ export function listenNotices() {
         notices = data;
         renderNotices();
         emit(EVENTS.NOTICES_CHANGED, notices);
+        noticeRoute.dataLoaded();
     }, (err) => reportListLoadError('공지사항', err));
 }

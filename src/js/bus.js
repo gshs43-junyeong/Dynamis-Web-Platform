@@ -27,5 +27,7 @@ export const EVENTS = {
     EVENTS_CHANGED: 'events:changed',
     FAQS_CHANGED: 'faqs:changed',
     MEMBERS_CHANGED: 'members:changed',
-    ROUTE_CHANGED: 'route:changed'
+    ROUTE_CHANGED: 'route:changed',
+    // { section: 'notice'|'event'|'faq'|null, id: string|null } — 주소가 가리키는 상세 글
+    DETAIL_ROUTE: 'route:detail'
 };
