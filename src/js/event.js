@@ -16,7 +16,7 @@ import { ITEMS_PER_PAGE, formatAuthorLabel, getByteLength, linkifyText, uiIcon, 
 import { prepareAttachments, uploadAttachments, countChunks, deletePostTree, renderAttachmentList, renderAttachmentPreviews, deleteAttachmentChunks } from './attachments.js';
 import { pushDetailUrl, leaveDetailUrl, bindDetailRoute } from './detailroute.js';
 import { reportListLoadError } from './loaderror.js';
-import { pollCachedList } from './listCache.js';
+import { pollCachedList, createListOverlay } from './listCache.js';
 import { loggedInUser, ensureAdminAction } from './state.js';
 import { renderLikeWidget } from './likes.js';
 import { serverNow, isClockOutOfSync } from './clock.js';
@@ -30,6 +30,14 @@ let openEventId = null; // 지금 상세 모달에 열려 있는 이벤트(닫�
 let eventCommentsListener = null;
 let eventLikeUnsub = null;
 let currentEventPage = 1;
+// 내가 방금 쓴·지운 이벤트를 캐시 목록보다 먼저 화면에 반영한다(listCache.js).
+const eventOverlay = createListOverlay();
+
+function refreshEventsLocally() {
+    events = eventOverlay.apply(events);
+    renderEvents();
+    emit(EVENTS.EVENTS_CHANGED, events);
+}
 
 // 목록에 렌더된 타이머 셀들을 매초 갱신하기 위한 목록.
 let timerCells = [];
@@ -166,6 +174,8 @@ export async function addEvent() {
         if (deadlineInput) deadlineInput.value = '';
         if (fileInput) fileInput.value = '';
         currentEventPage = 1;
+        eventOverlay.upsert({ ...eventCard, docId: eventRef.id });
+        refreshEventsLocally();
         alert('이벤트가 성공적으로 등록되었습니다.');
     } catch (err) {
         // 본문까지 쓰지 못했으면 반쯤 만들어진 글(빈 카드·남은 조각)을 치운다.
@@ -482,7 +492,10 @@ export async function deleteCurrentEvent() {
     if (!currentEventDocId) return;
     try {
         // 분할 조각 → 본문 → 카드 순서로 지운다(attachments.js 참고).
-        await deletePostTree('events', currentEventDocId);
+        const deletedId = currentEventDocId;
+        await deletePostTree('events', deletedId);
+        eventOverlay.remove(deletedId);
+        refreshEventsLocally();
         alert('성공적으로 이벤트가 영구 제거되었습니다.');
         closeEvent();
     } catch (err) {
@@ -527,7 +540,7 @@ export function listenEvents() {
         timerInterval = setInterval(updateTimerCells, 1000);
     }
     pollCachedList('/api/list-events', (data) => {
-        events = data;
+        events = eventOverlay.apply(data, { fromServer: true });
         renderEvents();
         emit(EVENTS.EVENTS_CHANGED, events);
         eventRoute.dataLoaded();

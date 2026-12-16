@@ -14,7 +14,7 @@ import {
 import { ITEMS_PER_PAGE, formatAuthorBatchName, getByteLength, iconLabel } from './utils.js';
 import { reportListLoadError } from './loaderror.js';
 import { pushDetailUrl, leaveDetailUrl, bindDetailRoute } from './detailroute.js';
-import { pollCachedList } from './listCache.js';
+import { pollCachedList, createListOverlay } from './listCache.js';
 import { loggedInUser } from './state.js';
 import { renderLikeWidget } from './likes.js';
 import { emit, EVENTS } from './bus.js';
@@ -27,6 +27,8 @@ let openFaqId = null; // 지금 상세 모달에 열려 있는 질문(닫혀 있
 let faqAnswersSnapshotListener = null;
 let faqLikeUnsub = null;
 let currentFaqPage = 1;
+// 내가 방금 쓴·지운 질문을 캐시 목록보다 먼저 화면에 반영한다(listCache.js).
+const faqOverlay = createListOverlay();
 
 export async function addFaqQuestion() {
     if (!loggedInUser) return alert('로그인이 필요합니다.');
@@ -76,12 +78,17 @@ export async function addFaqQuestion() {
     };
     try {
         const batch = writeBatch(db);
-        batch.set(doc(collection(db, 'faqs')), newFaq);
+        const faqRef = doc(collection(db, 'faqs'));
+        batch.set(faqRef, newFaq);
         if (!isAdmin) stageQuota(batch, uid, trafficState, { faqQuestionCount: 1 });
         await batch.commit();
         if (titleInput) titleInput.value = '';
         if (contentInput) contentInput.value = '';
         currentFaqPage = 1;
+        faqOverlay.upsert({ ...newFaq, docId: faqRef.id });
+        faqs = faqOverlay.apply(faqs);
+        renderFaqs();
+        emit(EVENTS.FAQS_CHANGED, faqs);
         alert('FAQ 질문이 등록되었습니다.');
     } catch (err) {
         alert('FAQ 질문 등록에 실패했습니다: ' + err.message);
@@ -307,7 +314,12 @@ export async function deleteCurrentFaq() {
     if (!confirm('정말 이 FAQ 질문을 삭제 처리 하시겠습니까? 복구가 불가합니다.')) return;
     if (!currentFaqDocId) return;
     try {
-        await deleteDoc(doc(db, 'faqs', currentFaqDocId));
+        const deletedId = currentFaqDocId;
+        await deleteDoc(doc(db, 'faqs', deletedId));
+        faqOverlay.remove(deletedId);
+        faqs = faqOverlay.apply(faqs);
+        renderFaqs();
+        emit(EVENTS.FAQS_CHANGED, faqs);
         alert('성공적으로 FAQ가 영구 제거되었습니다.');
         closeFaq();
     } catch (err) {
@@ -348,7 +360,7 @@ export function getFaqs() {
 // 자세한 배경은 listCache.js 참고.
 export function listenFaqs() {
     pollCachedList('/api/list-faqs', (data) => {
-        faqs = data;
+        faqs = faqOverlay.apply(data, { fromServer: true });
         renderFaqs();
         emit(EVENTS.FAQS_CHANGED, faqs);
         faqRoute.dataLoaded();

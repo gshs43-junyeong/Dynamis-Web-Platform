@@ -17,7 +17,7 @@ import { ITEMS_PER_PAGE, formatAuthorLabel, getByteLength, NOTICE_TAGS, linkifyT
 import { prepareAttachments, uploadAttachments, countChunks, deletePostTree, renderAttachmentList, renderAttachmentPreviews, deleteAttachmentChunks } from './attachments.js';
 import { pushDetailUrl, leaveDetailUrl, bindDetailRoute } from './detailroute.js';
 import { reportListLoadError } from './loaderror.js';
-import { pollCachedList } from './listCache.js';
+import { pollCachedList, createListOverlay } from './listCache.js';
 import { loggedInUser, ensureAdminAction } from './state.js';
 import { renderLikeWidget } from './likes.js';
 import { emit, EVENTS } from './bus.js';
@@ -33,6 +33,14 @@ let commentsSnapshotListener = null;
 let noticeLikeUnsub = null;
 let currentPage = 1;
 let activeTagFilter = null;
+// 내가 방금 쓴·지운·고정한 공지를 캐시 목록보다 먼저 화면에 반영한다(listCache.js).
+const noticeOverlay = createListOverlay();
+
+function refreshNoticesLocally() {
+    notices = noticeOverlay.apply(notices);
+    renderNotices();
+    emit(EVENTS.NOTICES_CHANGED, notices);
+}
 
 // 태그 텍스트(한글)를 CSS 클래스에 쓸 수 있는 슬러그로 매핑.
 const TAG_SLUG_MAP = {
@@ -144,6 +152,9 @@ export async function addNotice() {
         if (contentInput) contentInput.value = '';
         if (fileInput) fileInput.value = '';
         if (tagSelect) tagSelect.value = '';
+        noticeOverlay.upsert({ ...noticeCard, docId: noticeRef.id });
+        currentPage = 1;
+        refreshNoticesLocally();
         alert('공지사항이 성공적으로 등록되었습니다.');
     } catch (err) {
         // 본문까지 쓰지 못했으면 반쯤 만들어진 글(빈 카드·남은 조각)을 치운다.
@@ -164,6 +175,11 @@ export async function addNotice() {
 export async function togglePin(docId, isChecked) {
     if (!ensureAdminAction()) return;
     await updateDoc(doc(db, 'notices', docId), { pinned: isChecked });
+    const current = notices.find((n) => n.docId === docId);
+    if (current) {
+        noticeOverlay.upsert({ ...current, pinned: isChecked });
+        refreshNoticesLocally();
+    }
 }
 
 export function renderNotices() {
@@ -503,7 +519,10 @@ export async function deleteCurrentNotice() {
     if (!currentNoticeDocId) return;
     try {
         // 분할 조각 → 본문 → 카드 순서로 지운다(attachments.js 참고).
-        await deletePostTree('notices', currentNoticeDocId);
+        const deletedId = currentNoticeDocId;
+        await deletePostTree('notices', deletedId);
+        noticeOverlay.remove(deletedId);
+        refreshNoticesLocally();
         alert('성공적으로 공지가 영구 제거되었습니다.');
         closeNotice();
     } catch (err) {
@@ -550,7 +569,7 @@ export function getNotices() {
 // 구조라 비용도 낮다.
 export function listenNotices() {
     pollCachedList('/api/list-notices', (data) => {
-        notices = data;
+        notices = noticeOverlay.apply(data, { fromServer: true });
         renderNotices();
         emit(EVENTS.NOTICES_CHANGED, notices);
         noticeRoute.dataLoaded();
