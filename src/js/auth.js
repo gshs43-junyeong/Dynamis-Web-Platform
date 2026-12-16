@@ -31,6 +31,8 @@ import {
     browserSessionPersistence
 } from "firebase/auth";
 import { debugLog } from './utils.js';
+import { deletePostTree } from './attachments.js';
+import { ADMIN_ONLY_MODE, ADMIN_ONLY_REJECT_MESSAGE, SIGNUP_CLOSED_MESSAGE } from './sitemode.js';
 
 const SIGNUP_STORAGE_KEY = 'dynamis_pending_signup';
 let applyUserSessionUIFunc = null;
@@ -228,6 +230,17 @@ export function initializeAuthCallbacks(callback) {
             if (userDoc.exists()) {
                 debugLog('[Auth State] Existing user found in Firestore');
                 clearPendingSignupData();
+                // 관리자 전용 운영 모드(sitemode.js): 관리자가 아니면 세션을 바로 끊는다.
+                // 화면만의 차단이 아니다 — 같은 기간 firebase.rules의 adminOnlyMode()가
+                // 관리자 외 모든 쓰기를 서버에서 거부한다.
+                if (ADMIN_ONLY_MODE && userDoc.data().role !== 'admin') {
+                    clearPendingAuthIntent();
+                    await signOut(auth);
+                    applyUserSessionUIFunc(null);
+                    setAuthStatus('현재 관리자 외 로그인이 중단되었습니다.', 'error');
+                    alert(ADMIN_ONLY_REJECT_MESSAGE);
+                    return;
+                }
                 if (pendingAuthIntent?.type === 'signup') {
                     setAuthStatus(`${pendingAuthIntent.providerLabel} 회원가입 성공: 계정이 연결되었습니다.`, 'success');
                 } else if (pendingAuthIntent?.type === 'login') {
@@ -256,6 +269,15 @@ export function initializeAuthCallbacks(callback) {
             }
 
             debugLog('[Auth State] New user detected, checking pending signup data...');
+            if (ADMIN_ONLY_MODE) {
+                // 회원가입 중단 기간: 새 계정 문서를 만들지 않는다(규칙도 users 생성을 거부).
+                clearPendingSignupData();
+                clearPendingAuthIntent();
+                await signOut(auth);
+                applyUserSessionUIFunc(null);
+                alert(SIGNUP_CLOSED_MESSAGE);
+                return;
+            }
             const pendingData = getPendingSignupData();
             if (pendingData) {
                 debugLog('[Auth State] Pending signup data found');
@@ -385,6 +407,7 @@ function areConsentChecksPassed() {
 }
 
 export async function handleSignupWithGoogle() {
+    if (ADMIN_ONLY_MODE) return alert(SIGNUP_CLOSED_MESSAGE);
     const idInput = document.getElementById('signup-id');
     const batchInput = document.getElementById('signup-batch');
     const nameInput = document.getElementById('signup-name');
@@ -418,6 +441,7 @@ export async function handleSignupWithGoogle() {
 }
 
 export async function handleSignupWithGitHub() {
+    if (ADMIN_ONLY_MODE) return alert(SIGNUP_CLOSED_MESSAGE);
     const idInput = document.getElementById('signup-id');
     const batchInput = document.getElementById('signup-batch');
     const nameInput = document.getElementById('signup-name');
@@ -550,6 +574,10 @@ export function closeSignupPreview() {
 }
 
 export async function proceedSignupWithGoogle() {
+    if (ADMIN_ONLY_MODE) {
+        closeSignupPreview();
+        return alert(SIGNUP_CLOSED_MESSAGE);
+    }
     if (!signupPreviewData) return;
     const { id, batch, name } = signupPreviewData;
     
@@ -594,6 +622,10 @@ export async function proceedSignupWithGoogle() {
 }
 
 export async function proceedSignupWithGitHub() {
+    if (ADMIN_ONLY_MODE) {
+        closeSignupPreview();
+        return alert(SIGNUP_CLOSED_MESSAGE);
+    }
     if (!signupPreviewData) return;
     const { id, batch, name } = signupPreviewData;
     
@@ -645,14 +677,15 @@ export async function purgeUserOwnedData(userId, { includeTraffic = false } = {}
     // 1. 본인이 작성한 공지 삭제
     try {
         const noticesSnapshot = await getDocs(query(collection(db, 'notices'), where('authorId', '==', userId)));
-        await Promise.all(noticesSnapshot.docs.map(docSnap => deleteDoc(docSnap.ref)));
+        // 카드만 지우면 본문(content/main)과 분할 첨부 조각이 고아로 남는다.
+        await Promise.all(noticesSnapshot.docs.map(docSnap => deletePostTree('notices', docSnap.id)));
     } catch (err) {
         console.warn('[Purge] 공지 정리 실패(계속 진행):', err.message);
     }
     // 2. 본인이 작성한 이벤트 삭제
     try {
         const eventsSnapshot = await getDocs(query(collection(db, 'events'), where('authorId', '==', userId)));
-        await Promise.all(eventsSnapshot.docs.map(docSnap => deleteDoc(docSnap.ref)));
+        await Promise.all(eventsSnapshot.docs.map(docSnap => deletePostTree('events', docSnap.id)));
     } catch (err) {
         console.warn('[Purge] 이벤트 정리 실패(계속 진행):', err.message);
     }

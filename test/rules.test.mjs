@@ -11,6 +11,11 @@
 //   npm run test:rules
 //
 // 각 항목은 독립적이다(매 검사 전 clearFirestore 후 재시드).
+//
+// v1.0.1부터 규칙에 "관리자 전용 운영 모드"(adminOnlyMode)가 있다. 이 파일은 그
+// 스위치를 끈 상태(= 부원 쓰기가 열려 있는 평상시)의 규칙을 검증한다 — 모드를
+// 해제했을 때 기존 방어가 그대로 살아 있는지 확인하는 용도다. 모드가 켜진 실제
+// 배포 상태는 test/rules.adminonly.test.mjs가 따로 검증한다.
 import { readFileSync } from 'fs';
 import {
     initializeTestEnvironment,
@@ -20,15 +25,20 @@ import {
 import {
     doc, setDoc, updateDoc, deleteDoc, getDoc, getDocs, query, where,
     collection, writeBatch, increment,
-    serverTimestamp,
+    serverTimestamp, Bytes,
 } from 'firebase/firestore';
 
 // firebase.json의 firestore.rules 값과 같은 파일이어야 한다.
 const RULES = 'firebase.rules';
 
+const RULES_SRC = readFileSync(RULES, 'utf8');
+const ADMIN_ONLY_FN = /function adminOnlyMode\(\) \{\s*return (true|false);\s*\}/;
+if (!ADMIN_ONLY_FN.test(RULES_SRC)) throw new Error('firebase.rules에서 adminOnlyMode() 정의를 찾지 못했습니다.');
+const OPEN_RULES = RULES_SRC.replace(ADMIN_ONLY_FN, 'function adminOnlyMode() {\n    return false;\n  }');
+
 const testEnv = await initializeTestEnvironment({
     projectId: 'dynamis-audit',
-    firestore: { rules: readFileSync(RULES, 'utf8'), host: '127.0.0.1', port: 8085 },
+    firestore: { rules: OPEN_RULES, host: '127.0.0.1', port: 8085 },
 });
 
 // 규칙의 KST 판정(request.time + 9h)과 동일하게 계산
@@ -530,6 +540,20 @@ await check('W-12', '[정상] 경고 이력이 users 문서 재생성과 무관�
 console.log('\n=== users 문서에서 warnings 필드가 빠진 뒤에도 정상 동작 ===');
 await check('W-13', '[정상] warnings 필드 없이 소개글 저장', 'allow', () =>
     updateDoc(doc(ctx('bob'), 'users/bob'), { description: '경고 없는 계정' }));
+
+console.log('\n=== v1.0.1 분할 첨부는 관리자 전용 (모드 해제 상태에서도) ===');
+await reseed();
+await check('CH-1', '부원이 분할 조각 문서를 직접 작성', 'block', () =>
+    setDoc(doc(ctx('alice'), 'notices/n1/chunks/abc_0'), { data: Bytes.fromUint8Array(new Uint8Array(1000)) }));
+await check('CH-2', '부원이 본문에 분할 첨부 항목(10MB)을 싣기', 'block', () =>
+    setDoc(doc(ctx('alice'), 'notices/n1/content/main'), {
+        content: '본문',
+        files: [{ fileName: 'big.pdf', fileSize: 10000000, mime: 'application/pdf', chunkCount: 11, fileId: 'abc' }],
+    }));
+await check('CH-3', '[정상] 부원의 인라인 첨부는 그대로 허용', 'allow', () =>
+    setDoc(doc(ctx('alice'), 'notices/n1/content/main'), {
+        content: '본문', files: [{ fileName: 'a.pdf', fileSize: 3, fileData: 'data:application/pdf;base64,AAA=' }],
+    }));
 
 await testEnv.cleanup();
 

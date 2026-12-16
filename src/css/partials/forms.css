@@ -38,3 +38,8 @@
 
 .btn-oauth { display: inline-flex; align-items: center; justify-content: center; gap: 0.6em; }
 .btn-oauth-icon { width: 1.15em; height: 1.15em; flex-shrink: 0; }
+.btn:disabled, .btn[aria-disabled="true"] { opacity: 0.45; cursor: not-allowed; }
+.btn:disabled:hover { opacity: 0.45; }
+
+/* 관리자 전용 운영 모드 안내(로그인·회원가입 화면) — src/js/sitemode.js 참고 */
+.admin-only-notice { margin-bottom: 1.5rem; padding: 0.9rem 1rem; border-radius: 6px; border: 1px solid rgba(255, 193, 7, 0.45); background: rgba(255, 193, 7, 0.08); color: var(--text-primary, #fff); font-size: 0.9rem; line-height: 1.6; word-break: keep-all; }

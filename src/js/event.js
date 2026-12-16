@@ -12,7 +12,8 @@ import {
     orderBy,
     writeBatch
 } from "firebase/firestore";
-import { ITEMS_PER_PAGE, formatAuthorLabel, getByteLength, linkifyText, isSafeAttachmentData, hasAllowedAttachmentName, ALLOWED_ATTACHMENT_EXTENSION_LABEL, MAX_ATTACHMENT_FILE_BYTES, MAX_ATTACHMENT_TOTAL_ENCODED_BYTES, uiIcon, iconLabel, renderImagePreviews } from './utils.js';
+import { ITEMS_PER_PAGE, formatAuthorLabel, getByteLength, linkifyText, uiIcon, iconLabel } from './utils.js';
+import { prepareAttachments, uploadAttachments, countChunks, deletePostTree, renderAttachmentList, renderAttachmentPreviews, deleteAttachmentChunks } from './attachments.js';
 import { pushDetailUrl, leaveDetailUrl, bindDetailRoute } from './detailroute.js';
 import { reportListLoadError } from './loaderror.js';
 import { pollCachedList } from './listCache.js';
@@ -107,64 +108,12 @@ export async function addEvent() {
         }
     }
 
-    const uploadedFilesArray = [];
-    let totalNewSize = 0;
-    if (fileInput?.files.length > 0) {
-        if (loggedInUser.role === 'honored') {
-            alert('❌ 명예부원 등급은 파일 업로드가 절대 허용되지 않습니다.');
-            return;
-        }
-
-        for (let i = 0; i < fileInput.files.length; i++) {
-            totalNewSize += fileInput.files[i].size;
-        }
-
-        // 개별 파일이 너무 크면 FileReader로 전체를 메모리에 올리기 전에 즉시 막는다.
-        // 관리자 계정도 예외가 없다 — 예전에는 아래 일일 한도 체크만 관리자에게
-        // 생략됐을 뿐 이 검사 자체가 없어서, 큰 파일을 선택하면 서버에 닿기도 전에
-        // 브라우저가 멈추거나 크래시할 수 있었다.
-        const oversizedFile = Array.from(fileInput.files).find((f) => f.size > MAX_ATTACHMENT_FILE_BYTES);
-        if (oversizedFile) {
-            alert(`❌ [파일 크기 초과] "${oversizedFile.name}" 파일이 첨부 가능한 개별 용량(${Math.floor(MAX_ATTACHMENT_FILE_BYTES / 1024)}KB)을 초과합니다.`);
-            return;
-        }
-
-        // 확장자 화이트리스트. 받는 사람이 파일을 열었을 때 무엇이 실행되는지는
-        // 저장된 이름의 확장자가 정하므로(.html이면 브라우저가 로컬에서 실행한다),
-        // 여기서 먼저 막는다. 같은 검사가 firebase.rules에도 있어 UI를 우회해도
-        // 서버에서 다시 걸린다.
-        const badNameFile = Array.from(fileInput.files).find((f) => !hasAllowedAttachmentName(f.name));
-        if (badNameFile) {
-            alert(`❌ [허용되지 않는 형식] "${badNameFile.name}"은(는) 첨부할 수 없습니다.\n허용 확장자: ${ALLOWED_ATTACHMENT_EXTENSION_LABEL}`);
-            return;
-        }
-
-        if (!isAdmin) {
-            const uploadLimit = 2 * 1024 * 1024;
-            if (!withinLimit(trafficState, 'uploadBytes', totalNewSize, uploadLimit)) {
-                alert('⚠️ [업로드 제한] 하루 최대 파일 업로드 총량(2MB)을 초과하였거나 이번 파일이 허용치를 초과했습니다.');
-                return;
-            }
-        }
-
-        for (let i = 0; i < fileInput.files.length; i++) {
-            const file = fileInput.files[i];
-            const data = await new Promise((resolve, reject) => {
-                const reader = new FileReader();
-                reader.onload = (e) => resolve(e.target.result);
-                reader.onerror = reject;
-                reader.readAsDataURL(file);
-            });
-            uploadedFilesArray.push({ fileName: file.name, fileSize: file.size, fileData: data });
-        }
-
-        // 인코딩(base64) 후 합계가 서버 규칙의 상한을 넘지 않는지 마지막으로 확인.
-        const totalEncodedBytes = uploadedFilesArray.reduce((sum, f) => sum + f.fileData.length, 0);
-        if (totalEncodedBytes > MAX_ATTACHMENT_TOTAL_ENCODED_BYTES) {
-            alert('❌ [첨부 합계 초과] 첨부파일들의 합계 용량이 허용치를 초과합니다. 파일 수를 줄이거나 더 작은 파일로 시도해 주세요.');
-            return;
-        }
+    const prepared = await prepareAttachments(fileInput?.files, { role: loggedInUser.role, trafficState });
+    if (!prepared.ok) {
+        alert(prepared.message);
+        return;
     }
+    const { items: attachmentItems, totalNewSize } = prepared;
 
     const date = new Date().toLocaleDateString('ko-KR').replace(/\. /g, '.').replace(/\.$/, '');
     // 목록 카드(항상 읽기 가능) — 본문은 별도 문서에 넣어 마감 후 서버가 막는다.
@@ -179,11 +128,25 @@ export async function addEvent() {
         timestamp: Date.now()
     };
 
+    const submitBtn = document.querySelector('[data-action="event-add"]');
+    const submitLabel = submitBtn?.textContent;
+    const totalChunks = countChunks(attachmentItems);
+    if (submitBtn) submitBtn.disabled = true;
+    const eventRef = doc(collection(db, 'events'));
+    let cardCommitted = false;
+    let chunksWritten = false;
     try {
-        // 카드와 카운터는 한 배치로 원자적으로 쓴다(규칙이 getAfter로 대조).
-        // 본문은 부모 카드가 커밋된 뒤에 써야 한다 — 본문 규칙이 부모 문서를
-        // get()으로 읽어 작성자를 확인하므로 같은 배치에 넣으면 아직 없는 것으로 보인다.
-        const eventRef = doc(collection(db, 'events'));
+        // 1) 관리자 대용량 첨부의 분할 조각을 먼저 올린다(실패 시 자동 정리).
+        if (totalChunks > 0 && submitBtn) submitBtn.textContent = `첨부 업로드 중... (0/${totalChunks})`;
+        const fileEntries = await uploadAttachments(['events', eventRef.id], attachmentItems, (done, total) => {
+            if (submitBtn) submitBtn.textContent = `첨부 업로드 중... (${done}/${total})`;
+        });
+        chunksWritten = totalChunks > 0;
+        if (submitBtn) submitBtn.textContent = '게시하는 중...';
+
+        // 2) 카드와 카운터는 한 배치로 원자적으로 쓴다(규칙이 getAfter로 대조).
+        // 3) 본문은 부모 카드가 커밋된 뒤에 써야 한다 — 본문 규칙이 부모 문서를
+        //    get()으로 읽어 작성자를 확인하므로 같은 배치에 넣으면 아직 없는 것으로 보인다.
         const batch = writeBatch(db);
         batch.set(eventRef, eventCard);
         if (!isAdmin) {
@@ -192,10 +155,11 @@ export async function addEvent() {
             stageQuota(batch, uid, trafficState, deltas);
         }
         await batch.commit();
+        cardCommitted = true;
 
         await setDoc(doc(db, 'events', eventRef.id, 'content', 'main'), {
             content,
-            files: uploadedFilesArray
+            files: fileEntries
         });
         if (titleInput) titleInput.value = '';
         if (contentInput) contentInput.value = '';
@@ -204,7 +168,18 @@ export async function addEvent() {
         currentEventPage = 1;
         alert('이벤트가 성공적으로 등록되었습니다.');
     } catch (err) {
+        // 본문까지 쓰지 못했으면 반쯤 만들어진 글(빈 카드·남은 조각)을 치운다.
+        if (cardCommitted) {
+            await deletePostTree('events', eventRef.id).catch(() => {});
+        } else if (chunksWritten) {
+            await deleteAttachmentChunks(['events', eventRef.id]).catch(() => {});
+        }
         alert('작성 실패 (파일 용량이 너무 크거나 서버 통신 오류입니다): ' + err.message);
+    } finally {
+        if (submitBtn) {
+            submitBtn.disabled = false;
+            submitBtn.textContent = submitLabel;
+        }
     }
 }
 
@@ -362,7 +337,7 @@ async function openEventDetail(ev) {
     if (fileBox) fileBox.style.display = 'none';
     if (modalText) modalText.innerText = '';
     const previewBox = document.getElementById('event-modal-image-previews');
-    renderImagePreviews(previewBox, []);
+    renderAttachmentPreviews(previewBox, [], null);
 
     // 본문 문서를 서버에서 가져온다. 마감 후 비관리자/비작성자는 규칙이 막아 실패한다.
     let contentBlocked = false;
@@ -372,23 +347,13 @@ async function openEventDetail(ev) {
             const data = contentSnap.data();
             if (modalText) modalText.innerHTML = linkifyText(data.content || '');
             const filesToRender = data.files || [];
-            if (openEventId === ev.docId) renderImagePreviews(previewBox, filesToRender);
-            if (filesToRender.length > 0 && fileListContainer) {
-                if (fileBox) fileBox.style.display = 'block';
-                filesToRender.forEach((fObj) => {
-                    const link = document.createElement('a');
-                    link.className = 'file-item-link';
-                    link.href = '#';
-                    link.appendChild(uiIcon('file'));
-            const fileLabel = document.createElement('span');
-            fileLabel.textContent = `${fObj.fileName} 다운로드`;
-            link.appendChild(fileLabel);
-                    link.onclick = (e) => {
-                        e.preventDefault();
-                        executeFileDownloadSecure(fObj.fileData, fObj.fileName);
-                    };
-                    fileListContainer.appendChild(link);
-                });
+            if (openEventId === ev.docId) {
+                const parent = ['events', ev.docId];
+                renderAttachmentPreviews(previewBox, filesToRender, parent);
+                if (filesToRender.length > 0 && fileListContainer) {
+                    if (fileBox) fileBox.style.display = 'block';
+                    renderAttachmentList(fileListContainer, filesToRender, parent);
+                }
             }
         } else {
             contentBlocked = true;
@@ -464,23 +429,6 @@ async function openEventDetail(ev) {
     if (eventModal) eventModal.style.display = 'flex';
 }
 
-async function executeFileDownloadSecure(dataStr, nameStr) {
-    if (!loggedInUser) return alert('다운로드는 로그인된 회원 정보 세션이 있어야 동작합니다.');
-    // 형식(MIME)과 저장될 이름(확장자)을 둘 다 본다. 규칙이 강화되기 전에 올라온
-    // 문서나 SDK로 직접 쓴 문서가 남아 있을 수 있고, 실제로 사용자 기기에서 파일이
-    // 열리는 지점이 바로 여기이기 때문이다.
-    if (!isSafeAttachmentData(dataStr) || !hasAllowedAttachmentName(nameStr)) {
-        alert('⛔ 첨부파일 형식이 올바르지 않아 다운로드를 차단했습니다. 관리자에게 신고해 주세요.');
-        return;
-    }
-    const gateLink = document.createElement('a');
-    gateLink.href = dataStr;
-    gateLink.download = nameStr;
-    document.body.appendChild(gateLink);
-    gateLink.click();
-    document.body.removeChild(gateLink);
-}
-
 export async function addEventComment() {
     if (!loggedInUser) return alert('로그인이 풀렸습니다.');
     const input = document.getElementById('event-comment-input');
@@ -533,9 +481,8 @@ export async function deleteCurrentEvent() {
     if (!confirm('정말 이 이벤트를 삭제 처리 하시겠습니까? 복구가 불가합니다.')) return;
     if (!currentEventDocId) return;
     try {
-        // 본문 문서 먼저 삭제한 뒤 카드 문서 삭제.
-        await deleteDoc(doc(db, 'events', currentEventDocId, 'content', 'main')).catch(() => {});
-        await deleteDoc(doc(db, 'events', currentEventDocId));
+        // 분할 조각 → 본문 → 카드 순서로 지운다(attachments.js 참고).
+        await deletePostTree('events', currentEventDocId);
         alert('성공적으로 이벤트가 영구 제거되었습니다.');
         closeEvent();
     } catch (err) {
@@ -549,6 +496,7 @@ function closeEventModal() {
     if (eventModal) eventModal.style.display = 'none';
     if (eventCommentsListener) eventCommentsListener();
     if (eventLikeUnsub) { eventLikeUnsub(); eventLikeUnsub = null; }
+    renderAttachmentPreviews(document.getElementById('event-modal-image-previews'), [], null);
     openEventId = null;
 }
 

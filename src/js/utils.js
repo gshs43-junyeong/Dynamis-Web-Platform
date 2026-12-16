@@ -173,6 +173,15 @@ const ALLOWED_ATTACHMENT_EXTENSIONS = [
     'mp4', 'mov', 'm4v', 'mp3', 'wav'
 ];
 
+/**
+ * 분할 저장 첨부(관리자 대용량 파일)의 MIME을 허용 목록 안으로 정규화한다.
+ * 브라우저가 모르는 형식(hwp 등)은 빈 문자열로 주므로 octet-stream으로 둔다.
+ */
+export function normalizeAttachmentMime(type) {
+    const t = String(type || '').toLowerCase();
+    return ALLOWED_ATTACHMENT_MIME.includes(t) ? t : 'application/octet-stream';
+}
+
 export function isSafeAttachmentData(dataStr) {
     if (typeof dataStr !== 'string') return false;
     const match = /^data:([a-z0-9.+-]+\/[a-z0-9.+-]+)[;,]/i.exec(dataStr);
@@ -183,7 +192,7 @@ export function isSafeAttachmentData(dataStr) {
 // 상세 화면에서 <img>로 바로 그려 줄 수 있는 이미지 형식. 첨부 허용 목록 가운데
 // 브라우저가 실제로 그릴 수 있는 것만 고른다(HEIC/HEIF는 대부분 못 그려서 제외하고,
 // SVG는 스크립트를 품을 수 있어 첨부 자체가 금지돼 있다).
-const PREVIEWABLE_IMAGE_MIME = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/bmp', 'image/avif'];
+export const PREVIEWABLE_IMAGE_MIME = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/bmp', 'image/avif'];
 
 /** 첨부 하나가 본문 안 미리보기로 보여 줄 수 있는 이미지인지. */
 export function isPreviewableImage(fileObj) {
@@ -191,34 +200,6 @@ export function isPreviewableImage(fileObj) {
     if (!isSafeAttachmentData(dataStr) || !hasAllowedAttachmentName(fileObj?.fileName)) return false;
     const mime = /^data:([^;,]+)/i.exec(dataStr)[1].toLowerCase();
     return PREVIEWABLE_IMAGE_MIME.includes(mime);
-}
-
-/**
- * 첨부 중 이미지인 것을 container 안에 미리보기로 그린다. 이미지가 없으면 숨긴다.
- * src에는 검증을 통과한 data: URL만 들어간다(CSP img-src가 data:를 허용).
- * 클릭하면 원본 크기로 펼치고, 다시 누르면 접는다.
- */
-export function renderImagePreviews(container, files) {
-    if (!container) return;
-    container.innerHTML = '';
-    const images = (files || []).filter(isPreviewableImage);
-    images.forEach((fObj) => {
-        const figure = document.createElement('figure');
-        figure.className = 'attachment-preview';
-        const img = document.createElement('img');
-        img.src = fObj.fileData;
-        img.alt = fObj.fileName;
-        img.loading = 'lazy';
-        img.decoding = 'async';
-        img.title = '클릭하면 크게 보기';
-        img.addEventListener('click', () => figure.classList.toggle('is-expanded'));
-        const caption = document.createElement('figcaption');
-        caption.textContent = fObj.fileName;
-        figure.appendChild(img);
-        figure.appendChild(caption);
-        container.appendChild(figure);
-    });
-    container.style.display = images.length ? 'flex' : 'none';
 }
 
 /** 저장될 파일 이름이 허용 확장자로 끝나는지. 경로 구분자·제어문자도 함께 막는다. */

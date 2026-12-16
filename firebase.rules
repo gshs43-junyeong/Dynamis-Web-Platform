@@ -60,6 +60,7 @@ service cloud.firestore {
       // 동작(요청이 잘못된 timestamp로도 조용히 통과됨)이 있었다. 동일 함수를
       // top-level로 옮기니 문제없이 동작해, 원인 규명 없이 안전하게 검증된 이 형태로 둔다.
       allow create: if canPostNotice()
+                    && writeAllowed()
                     && isValidNotice(request.resource.data)
                     && isAuthenticAuthor(request.resource.data)
                     && isAllowedAttachment(request.resource.data)
@@ -68,6 +69,7 @@ service cloud.firestore {
                     && underQuota('noticeCount', 5);
 
       allow update: if request.auth != null
+                    && writeAllowed()
                     && (
                       (resource.data.authorId == request.auth.uid
                        && isValidNotice(request.resource.data)
@@ -102,6 +104,7 @@ service cloud.firestore {
       match /content/{contentId} {
         allow read: if true;
         allow create, update: if request.auth != null
+                    && writeAllowed()
                     && contentId == 'main'
                     && isValidNoticeContent(request.resource.data)
                     && isAllowedAttachment(request.resource.data)
@@ -110,11 +113,27 @@ service cloud.firestore {
                     && (noticeAuthorId(database, noticeId) == request.auth.uid || isAdmin());
       }
 
+      // 관리자 대용량 첨부의 분할 조각(v1.0.1). Blaze 요금제 없이는 Storage를 쓸 수
+      // 없어서, 파일 원본 바이트를 ~900KB씩 잘라 문서 여러 개에 나눠 담는다
+      // (src/js/attachments.js). content/main의 files 항목이 {fileId, chunkCount}로
+      // 이 문서들을 가리킨다 — chunkedFileOk() 참고.
+      //
+      // 쓰기는 관리자만, 문서 ID는 {fileId}_{순번} 형태만, 필드는 bytes 하나(data)만.
+      // 수정은 막는다(올린 조각을 바꿀 일이 없다). 읽기는 본문과 같은 공개 범위.
+      match /chunks/{chunkId} {
+        allow read: if true;
+        allow create: if isChunkWrite(chunkId);
+        allow update: if false;
+        allow delete: if isAdmin()
+                    || (request.auth != null && noticeAuthorId(database, noticeId) == request.auth.uid);
+      }
+
       match /comments/{commentId} {
         allow read: if true;
         // isFreshTimestamp를 isValidComment 안이 아니라 여기 top-level에 두는 이유는
         // 공지 create 규칙의 주석과 같다(underQuota와 중첩 평가 시의 이상 동작 회피).
         allow create: if request.auth != null
+                      && writeAllowed()
                       && isValidComment(request.resource.data)
                       && isAuthenticAuthor(request.resource.data)
                       && isFreshTimestamp(request.resource.data.timestamp)
@@ -123,6 +142,7 @@ service cloud.firestore {
         // 관리자에게 주는 모더레이션 수단은 "삭제"이지 "남의 말 고쳐 쓰기"가 아니므로
         // update에서 isAdmin() 분기를 뺐다(현재 클라이언트에 댓글 수정 UI도 없다).
         allow update: if request.auth != null
+                      && writeAllowed()
                       && resource.data.authorId == request.auth.uid
                       && isValidComment(request.resource.data)
                       && authorAndTimeUnchanged();
@@ -134,6 +154,7 @@ service cloud.firestore {
       match /likes/{likeId} {
         allow read: if true;
         allow create: if request.auth != null
+                      && writeAllowed()
                       && likeId == request.auth.uid
                       && isValidLike(request.resource.data, request.auth.uid);
         allow update, delete: if false;
@@ -147,11 +168,13 @@ service cloud.firestore {
       allow read: if true;
 
       allow create: if canPostNotice()
+                    && writeAllowed()
                     && isValidEvent(request.resource.data)
                     && isAuthenticAuthor(request.resource.data)
                     && underQuota('eventCount', 5);
 
       allow update: if request.auth != null
+                    && writeAllowed()
                     && (
                       (resource.data.authorId == request.auth.uid
                        && isValidEvent(request.resource.data)
@@ -178,6 +201,7 @@ service cloud.firestore {
                     || isAdmin()
                     || (request.auth != null && eventAuthorId(database, eventId) == request.auth.uid);
         allow create, update: if request.auth != null
+                    && writeAllowed()
                     && contentId == 'main'
                     && isValidEventContent(request.resource.data)
                     && isAllowedAttachment(request.resource.data)
@@ -186,11 +210,25 @@ service cloud.firestore {
                     && (eventAuthorId(database, eventId) == request.auth.uid || isAdmin());
       }
 
+      // 관리자 대용량 첨부의 분할 조각 — notices의 같은 블록 주석 참고.
+      // 읽기 범위는 본문(content)과 똑같이 마감 시각으로 묶는다. 조각만 따로 열려
+      // 있으면 마감 후에도 첨부를 그대로 내려받을 수 있게 된다.
+      match /chunks/{chunkId} {
+        allow read: if request.time.toMillis() < eventDeadline(database, eventId)
+                    || isAdmin()
+                    || (request.auth != null && eventAuthorId(database, eventId) == request.auth.uid);
+        allow create: if isChunkWrite(chunkId);
+        allow update: if false;
+        allow delete: if isAdmin()
+                    || (request.auth != null && eventAuthorId(database, eventId) == request.auth.uid);
+      }
+
       match /comments/{commentId} {
         allow read: if true;
         // isFreshTimestamp를 isValidComment 안이 아니라 여기 top-level에 두는 이유는
         // 공지 create 규칙의 주석과 같다(underQuota와 중첩 평가 시의 이상 동작 회피).
         allow create: if request.auth != null
+                      && writeAllowed()
                       && isValidComment(request.resource.data)
                       && isAuthenticAuthor(request.resource.data)
                       && isFreshTimestamp(request.resource.data.timestamp)
@@ -199,6 +237,7 @@ service cloud.firestore {
         // 관리자에게 주는 모더레이션 수단은 "삭제"이지 "남의 말 고쳐 쓰기"가 아니므로
         // update에서 isAdmin() 분기를 뺐다(현재 클라이언트에 댓글 수정 UI도 없다).
         allow update: if request.auth != null
+                      && writeAllowed()
                       && resource.data.authorId == request.auth.uid
                       && isValidComment(request.resource.data)
                       && authorAndTimeUnchanged();
@@ -209,6 +248,7 @@ service cloud.firestore {
       match /likes/{likeId} {
         allow read: if true;
         allow create: if request.auth != null
+                      && writeAllowed()
                       && likeId == request.auth.uid
                       && isValidLike(request.resource.data, request.auth.uid);
         allow update, delete: if false;
@@ -243,12 +283,14 @@ service cloud.firestore {
                   && (request.auth.uid == userId || isAdmin());
 
       allow create: if request.auth != null
+                    && writeAllowed()
                     && request.auth.uid == userId
                     && isValidUser(request.resource.data)
                     && request.resource.data.uid == userId
                     && request.resource.data.role == 'general';
 
       allow update: if request.auth != null
+                    && writeAllowed()
                     && (request.auth.uid == userId || isAdmin())
                     && isValidUserUpdate(resource.data, request.resource.data, isAdmin());
 
@@ -259,6 +301,7 @@ service cloud.firestore {
       match /likes/{likeId} {
         allow read: if true;
         allow create: if request.auth != null
+                      && writeAllowed()
                       && likeId == request.auth.uid
                       && isValidLike(request.resource.data, request.auth.uid);
         allow update, delete: if false;
@@ -318,6 +361,7 @@ service cloud.firestore {
       // 승격 시점에 생성하고 강등 시점에 삭제하도록 클라이언트를 바꿨고, 여기서
       // 서버로도 강제한다.
       allow create, update: if request.auth != null
+                    && writeAllowed()
                     && (request.auth.uid == userId || isAdmin())
                     && isValidMemberProfile(request.resource.data, userId)
                     && request.resource.data.role != 'general';
@@ -332,6 +376,7 @@ service cloud.firestore {
       // FAQ 질문은 로그인한 사용자면 등급과 무관하게 작성 가능(화면 구성과 동일).
       // 다만 작성자 표기는 본인 users 문서와 대조한다.
       allow create: if request.auth != null
+                    && writeAllowed()
                     && isValidFaq(request.resource.data)
                     && isAuthenticAuthor(request.resource.data)
                     && isFreshTimestamp(request.resource.data.timestamp)
@@ -342,6 +387,7 @@ service cloud.firestore {
       // 제목·본문·작성자 표기를 임의로 고쳐 쓸 수 있었다(실측 확인). 삭제 권한을
       // 주려던 의도가 편집 권한까지 함께 준 경우다.
       allow update: if request.auth != null
+                    && writeAllowed()
                     && resource.data.authorId == request.auth.uid
                     && isValidFaq(request.resource.data)
                     && authorAndTimeUnchanged();
@@ -354,12 +400,14 @@ service cloud.firestore {
 
         // 답변은 부원/관리자만.
         allow create: if isModerator()
+                      && writeAllowed()
                       && isValidAnswer(request.resource.data)
                       && isAuthenticAuthor(request.resource.data)
                       && isFreshTimestamp(request.resource.data.timestamp);
 
         // 질문과 같은 이유로 편집은 본인만, 삭제는 모더레이터도 가능.
         allow update: if request.auth != null
+                      && writeAllowed()
                       && resource.data.authorId == request.auth.uid
                       && isValidAnswer(request.resource.data)
                       && authorAndTimeUnchanged();
@@ -371,6 +419,7 @@ service cloud.firestore {
       match /likes/{likeId} {
         allow read: if true;
         allow create: if request.auth != null
+                      && writeAllowed()
                       && likeId == request.auth.uid
                       && isValidLike(request.resource.data, request.auth.uid);
         allow update, delete: if false;
@@ -394,11 +443,13 @@ service cloud.firestore {
       allow read: if request.auth != null && request.auth.uid == uid;
 
       allow create: if request.auth != null
+                   && writeAllowed()
                    && request.auth.uid == uid
                    && isValidTraffic(request.resource.data)
                    && isTodayKst(request.resource.data);
 
       allow update: if request.auth != null
+                   && writeAllowed()
                    && request.auth.uid == uid
                    && isValidTraffic(request.resource.data)
                    // 쓰려는 문서는 반드시 "오늘" 날짜여야 한다((c) 차단)
@@ -448,12 +499,14 @@ service cloud.firestore {
       // list(질의)는 계속 열어 둔다 — 가입 시 같은 기수·이름 중복 검사가
       // where('batch'==).where('name'==) 쿼리라서, 막으면 중복 검사가 깨진다.
       allow create: if request.auth != null
+                    && writeAllowed()
                     && isValidUsername(request.resource.data)
                     && request.resource.data.uid == request.auth.uid
                     && selfExists()
                     && userDoc(request.auth.uid).id == id;
 
       allow update: if request.auth != null
+                    && writeAllowed()
                     && resource.data.uid == request.auth.uid
                     && request.resource.data.uid == resource.data.uid
                     && isValidUsername(request.resource.data);
@@ -510,6 +563,29 @@ service cloud.firestore {
   // 부원 + 관리자 (FAQ 답변/모더레이션 권한)
   function isModerator() {
     return selfRole() in ['member', 'admin'];
+  }
+
+  // ---------------------------------------------------------------------------
+  // 관리자 전용 운영 모드 (v1.0.1~)
+  //
+  // 학교 측 교내 로그인 서비스 중단 안내에 따라, 서버 이전(예정: 내년 1월
+  // Cloudflare)과 함께 보안을 다시 정비할 때까지 관리자 외 모든 생성·수정을
+  // 서버에서 막는다. 열람(read)은 그대로 공개이고, 본인 글·계정 "삭제"와 경고 확인
+  // 표시처럼 데이터를 줄이거나 상태만 확인하는 쓰기는 막지 않는다.
+  //
+  // 해제: adminOnlyMode()가 false를 돌려주게 바꾸고 규칙을 다시 배포한다.
+  // 클라이언트의 src/js/sitemode.js ADMIN_ONLY_MODE도 함께 false로 바꿀 것.
+  //
+  // writeAllowed()는 각 allow 식의 top-level 조건으로만 쓴다(다른 검증 함수 안에
+  // 중첩하지 않는다) — 이 파일의 isFreshTimestamp 주석에 적힌 중첩 평가 이상
+  // 동작을 피하기 위해서다.
+  // ---------------------------------------------------------------------------
+  function adminOnlyMode() {
+    return true;
+  }
+
+  function writeAllowed() {
+    return isAdmin() || !adminOnlyMode();
   }
 
   // 공지/이벤트 작성 권한: 관리자·부원·명예부원만.
@@ -593,14 +669,56 @@ service cloud.firestore {
   // (MIME과 달리 확장자는 목록이 유한하고 명확하다). src/js/utils.js의
   // ALLOWED_ATTACHMENT_EXTENSIONS와 같은 목록을 유지할 것.
   function fileEntryOk(f, maxBytes) {
-    return f.fileData is string
-           && f.fileData.size() <= maxBytes
-           && !f.fileData.matches('(?i)^data:\\s*(text/html|image/svg\\+xml|application/xhtml\\+xml|text/xml|application/xml|text/javascript|application/javascript)\\s*[;,].*')
+    return f is map
+           && (
+             ('fileData' in f
+              && f.fileData is string
+              && f.fileData.size() <= maxBytes
+              && !f.fileData.matches('(?i)^data:\\s*(text/html|image/svg\\+xml|application/xhtml\\+xml|text/xml|application/xml|text/javascript|application/javascript)\\s*[;,].*')
+              && fileNameOk(f))
+             || chunkedFileOk(f)
+           );
+  }
+
+  function fileNameOk(f) {
+    return 'fileName' in f
            && f.fileName is string
            && f.fileName.size() > 0
            && f.fileName.size() <= 200
            && !f.fileName.matches('.*[/\\\\\\x{202a}-\\x{202e}\\x{2066}-\\x{2069}\\x{0000}-\\x{001f}].*')
            && f.fileName.matches('(?i).*\\.(png|jpe?g|gif|webp|bmp|avif|heic|heif|pdf|txt|csv|md|rtf|docx?|xlsx?|pptx?|hwpx?|zip|mp4|mov|m4v|mp3|wav)$');
+  }
+
+  // 분할 저장 첨부 항목(관리자 전용, v1.0.1). 파일 본체는 <글>/chunks/{fileId}_{i}
+  // 문서들에 있고, 여기에는 이름·크기·MIME·조각 수만 담긴다. 파일당 10MB(10485760
+  // 바이트), 조각은 최대 12개(~900KB × 12). MIME은 인라인과 같은 기준으로 능동
+  // 콘텐츠 타입을 막고, 확장자 허용 목록도 같다. src/js/attachments.js와 같은 값.
+  function chunkedFileOk(f) {
+    return isAdmin()
+           && f.keys().hasOnly(['fileName', 'fileSize', 'mime', 'chunkCount', 'fileId'])
+           && f.fileId is string
+           && f.fileId.matches('^[A-Za-z0-9]{1,32}$')
+           && f.fileSize is int
+           && f.fileSize > 0
+           && f.fileSize <= 10485760
+           && f.chunkCount is int
+           && f.chunkCount >= 1
+           && f.chunkCount <= 12
+           && f.mime is string
+           && f.mime.size() <= 120
+           && !f.mime.matches('(?i)^\\s*(text/html|image/svg\\+xml|application/xhtml\\+xml|text/xml|application/xml|text/javascript|application/javascript)\\s*(;.*)?$')
+           && fileNameOk(f);
+  }
+
+  // 분할 조각 문서 쓰기: 관리자만, ID는 {fileId}_{0~11}, 필드는 bytes 하나.
+  // 문서 하나가 1MiB를 넘을 수 없으므로 조각 크기는 1,000,000바이트로 묶는다
+  // (클라이언트는 921,600바이트씩 자른다).
+  function isChunkWrite(chunkId) {
+    return isAdmin()
+           && chunkId.matches('^[A-Za-z0-9]{1,32}_([0-9]|1[01])$')
+           && request.resource.data.keys().hasOnly(['data'])
+           && request.resource.data.data is bytes
+           && request.resource.data.data.size() <= 1000000;
   }
 
   // Firestore 규칙 언어에는 리스트에 대한 map/reduce가 없어, 최대 개수(10)만큼

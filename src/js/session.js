@@ -13,6 +13,7 @@ import { renderNotices } from './notice.js';
 import { syncAdminUserConsole } from './admin.js';
 import { syncMembersSection } from './members.js';
 import { verifyClock } from './clock.js';
+import { ADMIN_ONLY_MODE, FAQ_WRITE_DISABLED_MESSAGE } from './sitemode.js';
 
 // 로그인 상태 변화(auth 콜백)에 따라 화면 전체의 세션 의존 UI를 갱신한다.
 export function applyUserSessionUI(user) {
@@ -66,11 +67,14 @@ export function applyUserSessionUI(user) {
     if (faqWriteBox) {
         faqWriteBox.style.display = 'block';
     }
+    // 관리자 전용 운영 모드에서는 FAQ 질문 작성을 누구에게도 열지 않고 안내문만 둔다.
+    // (답변은 관리자가 FAQ 상세 화면에서 계속 달 수 있다.)
     if (faqWriteGuestMessage) {
-        faqWriteGuestMessage.style.display = normalizedUser ? 'none' : 'block';
+        if (ADMIN_ONLY_MODE) faqWriteGuestMessage.textContent = FAQ_WRITE_DISABLED_MESSAGE;
+        faqWriteGuestMessage.style.display = (ADMIN_ONLY_MODE || !normalizedUser) ? 'block' : 'none';
     }
     if (faqWriteForm) {
-        faqWriteForm.style.display = normalizedUser ? 'block' : 'none';
+        faqWriteForm.style.display = (!ADMIN_ONLY_MODE && normalizedUser) ? 'block' : 'none';
     }
 
     const adminMenu = document.getElementById('admin-menu');
